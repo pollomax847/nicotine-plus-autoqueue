@@ -46,7 +46,7 @@ Set `slskd_api_url` (e.g. `http://localhost:5030/api/v0`) and `slskd_api_key` in
 - **slskd → Nicotine+**: any non-completed download slskd has queued (from its own web UI, or from something like soularr/Lidarr talking to slskd directly) gets mirrored into Nicotine+ via `enqueue_download()`.
 - **Nicotine+ → slskd**: any pending (not-yet-`Finished`) audio download in Nicotine+ gets pushed to slskd via `POST /transfers/downloads/{username}`.
 
-Both directions dedupe against what the other side already knows about (matched on username + virtual path), so this settles rather than looping forever. Leave `slskd_api_url` empty to disable this entirely and run as a plain Nicotine+ queue/status bridge.
+Both directions dedupe on **release**, not on the exact (user, path) pair: the album/compilation folder name (or the track title itself, for a loose single file). This matters because the same release is often available from more than one user — deduping by username would happily queue it a second time from someone else, doubling the transfer for nothing. Concretely: all tracks belonging to one release from one user/directory get queued together in the same pass, but once that release is known, a *different* user's copy of it is skipped. Leave `slskd_api_url` empty to disable this entirely and run as a plain Nicotine+ queue/status bridge.
 
 ## Settings
 

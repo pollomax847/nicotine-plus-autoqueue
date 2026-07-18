@@ -19,6 +19,16 @@ AUDIO_EXTENSIONS = (
 )
 
 
+def _release_key(virtual_path):
+    # Group by album/compilation folder name (or the track title itself
+    # when there's no folder) instead of matching the exact (user, path)
+    # pair -- avoids pulling the same release from two different sources
+    # at once just because a different user happens to have it too.
+    parts = virtual_path.replace('/', '\\').split('\\')
+    name = parts[-2] if len(parts) >= 2 else parts[-1]
+    return name.strip().lower()
+
+
 class Plugin(BasePlugin):
 
     def __init__(self, *args, **kwargs):
@@ -164,7 +174,7 @@ class Plugin(BasePlugin):
         if not api_url:
             return
 
-        known = {(t['username'], t['virtual_path']) for t in known_transfers}
+        known_releases = {_release_key(t['virtual_path']) for t in known_transfers}
 
         try:
             slskd_downloads = self._fetch_slskd_downloads(api_url)
@@ -174,21 +184,37 @@ class Plugin(BasePlugin):
 
         for transfer in slskd_downloads:
             user = transfer.get('username')
+            if not user:
+                continue
+
             for directory in transfer.get('directories', []):
+                # Merge into known_releases only after the whole
+                # directory (one release from this one peer) is done, so
+                # sibling tracks of the same release/user don't block
+                # each other -- only a *different* peer offering the
+                # same release afterwards gets skipped.
+                newly_queued = set()
+
                 for file in directory.get('files', []):
                     if file.get('state', '').startswith('Completed'):
                         continue
 
                     filename = file.get('filename')
-                    if not user or not filename or (user, filename) in known:
+                    if not filename:
+                        continue
+
+                    release = _release_key(filename)
+                    if release in known_releases:
                         continue
 
                     try:
                         self.core.downloads.enqueue_download(user, filename, size=file.get('size', 0))
                         self.log(f"mirrored from slskd: {user} - {filename}")
-                        known.add((user, filename))
+                        newly_queued.add(release)
                     except Exception as e:
                         self.log(f"failed to queue {user} - {filename} from slskd: {e}")
+
+                known_releases |= newly_queued
 
     def _sync_to_slskd(self, known_transfers):
         # Anything Nicotine+ has pending gets pushed to slskd too, so
@@ -210,33 +236,47 @@ class Plugin(BasePlugin):
             self.log(f"failed to fetch slskd downloads for sync: {e}")
             return
 
-        slskd_known = set()
+        slskd_known_releases = set()
         for transfer in slskd_downloads:
-            user = transfer.get('username')
             for directory in transfer.get('directories', []):
                 for file in directory.get('files', []):
-                    slskd_known.add((user, file.get('filename')))
+                    filename = file.get('filename')
+                    if filename:
+                        slskd_known_releases.add(_release_key(filename))
+
+        # Group by (user, release) so a whole album is pushed together --
+        # marking the release as known only once its group is done means
+        # sibling tracks don't block each other, while a second group for
+        # the same release (a different user/source) still gets skipped.
+        groups = {}
+        for t in pending:
+            key = (t['username'], _release_key(t['virtual_path']))
+            groups.setdefault(key, []).append(t)
 
         max_per_run = self.settings.get('slskd_sync_max_per_run', 60)
         added = 0
 
-        for t in pending:
+        for (username, release), items in groups.items():
             if added >= max_per_run:
                 break
-
-            key = (t['username'], t['virtual_path'])
-            if key in slskd_known:
+            if release in slskd_known_releases:
                 continue
 
-            url = f"{api_url}/transfers/downloads/{quote(t['username'], safe='')}"
-            payload = [{'filename': t['virtual_path'], 'size': t.get('size', 0)}]
+            for t in items:
+                if added >= max_per_run:
+                    break
 
-            try:
-                r = requests.post(url, headers=self._slskd_headers(), json=payload, timeout=5)
-                if r.ok:
-                    self.log(f"mirrored to slskd: {t['username']} - {t['virtual_path']}")
-                    added += 1
-                else:
-                    self.log(f"slskd rejected {t['username']} - {t['virtual_path']}: HTTP {r.status_code}")
-            except requests.RequestException as e:
-                self.log(f"failed to push {t['username']} - {t['virtual_path']} to slskd: {e}")
+                url = f"{api_url}/transfers/downloads/{quote(username, safe='')}"
+                payload = [{'filename': t['virtual_path'], 'size': t.get('size', 0)}]
+
+                try:
+                    r = requests.post(url, headers=self._slskd_headers(), json=payload, timeout=5)
+                    if r.ok:
+                        self.log(f"mirrored to slskd: {username} - {t['virtual_path']}")
+                        added += 1
+                    else:
+                        self.log(f"slskd rejected {username} - {t['virtual_path']}: HTTP {r.status_code}")
+                except requests.RequestException as e:
+                    self.log(f"failed to push {username} - {t['virtual_path']} to slskd: {e}")
+
+            slskd_known_releases.add(release)
