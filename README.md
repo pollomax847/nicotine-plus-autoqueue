@@ -2,7 +2,9 @@
 
 A small [Nicotine+](https://nicotine-plus.org/) plugin that lets an external program (a download manager, a script, anything) queue Soulseek downloads without talking to Nicotine+ directly. It watches a JSON "inbox" file, queues whatever it finds using Nicotine+'s own download API, and writes back the live state of every transfer so the external program can track completion.
 
-This was built to let [Headphones](https://github.com/rembo10/headphones) (a music library manager) trigger downloads through Nicotine+, while still using another tool (e.g. [slskd](https://github.com/slskd/slskd)) for searching. Nothing in the plugin is Headphones-specific though — any program that can read/write JSON files can use it.
+It can also keep its downloads two-way synced with a running [slskd](https://github.com/slskd/slskd) instance, so both clients end up working on the same files regardless of which one a download originated in.
+
+This was built to let [Headphones](https://github.com/rembo10/headphones) (a music library manager) trigger downloads through Nicotine+, while still using slskd for searching (and for anything else that queues downloads in slskd directly, e.g. soularr/Lidarr). Nothing in the plugin is Headphones-specific though — any program that can read/write JSON files can use the inbox/status side, independently of the slskd sync.
 
 ## How it works
 
@@ -37,6 +39,15 @@ with open(QUEUE_FILE, 'w') as f:
 
 Within one poll cycle, Nicotine+ will start queueing the download. Poll `~/nicotine_inbox/status.json` afterwards to watch it progress.
 
+## Syncing with slskd (optional)
+
+Set `slskd_api_url` (e.g. `http://localhost:5030/api/v0`) and `slskd_api_key` in the plugin settings to enable two-way sync, each poll cycle:
+
+- **slskd → Nicotine+**: any non-completed download slskd has queued (from its own web UI, or from something like soularr/Lidarr talking to slskd directly) gets mirrored into Nicotine+ via `enqueue_download()`.
+- **Nicotine+ → slskd**: any pending (not-yet-`Finished`) audio download in Nicotine+ gets pushed to slskd via `POST /transfers/downloads/{username}`.
+
+Both directions dedupe against what the other side already knows about (matched on username + virtual path), so this settles rather than looping forever. Leave `slskd_api_url` empty to disable this entirely and run as a plain Nicotine+ queue/status bridge.
+
 ## Settings
 
 Configurable from Nicotine+'s plugin settings dialog:
@@ -44,9 +55,13 @@ Configurable from Nicotine+'s plugin settings dialog:
 | Setting | Default | Description |
 |---|---|---|
 | `poll_interval` | `15` | Seconds between checks of the queue file |
+| `slskd_api_url` | *(empty)* | Base URL of slskd's API, e.g. `http://localhost:5030/api/v0`. Empty disables slskd sync. |
+| `slskd_api_key` | *(empty)* | slskd API key, sent as the `X-API-Key` header. |
+| `slskd_sync_max_per_run` | `60` | Max files pushed to slskd per cycle, so a large backlog can't make one cycle run long. |
 
 ## Notes
 
 - Multiple entries can be written at once (a list of `[user, path]` pairs); the plugin drains the whole file each cycle.
 - Writes to the queue file use `fcntl` file locking so it's safe to append from a producer while the plugin is mid-read.
 - The plugin only *reads* `queue.json` and only *writes* `status.json` — it never deletes or modifies files outside `~/nicotine_inbox/`.
+- The slskd API key lives in your local Nicotine+ settings, never in this repo — don't hardcode it if you fork/modify the plugin.
