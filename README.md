@@ -48,6 +48,17 @@ Set `slskd_api_url` (e.g. `http://localhost:5030/api/v0`) and `slskd_api_key` in
 
 Both directions dedupe on **release**, not on the exact (user, path) pair: the album/compilation folder name (or the track title itself, for a loose single file). This matters because the same release is often available from more than one user — deduping by username would happily queue it a second time from someone else, doubling the transfer for nothing. Concretely: all tracks belonging to one release from one user/directory get queued together in the same pass, but once that release is known, a *different* user's copy of it is skipped. Leave `slskd_api_url` empty to disable this entirely and run as a plain Nicotine+ queue/status bridge.
 
+Generic multi-disc folder names ("CD1", "Disc 2", ...) aren't distinctive enough to dedupe/match on by themselves — countless unrelated box sets all have a folder literally named "CD2". When the current folder looks like a bare disc number, the parent folder above it is folded in too, so the release key stays specific to that one release.
+
+### Alternative-source search
+
+When a release's current source fails outright (an unreachable/offline user — nothing gets through for any file in that release), the plugin searches slskd's network for a *different* user offering the same release and queues that instead:
+
+- A release pushed to slskd that the target user rejects gets re-searched, and a new source (if found) is queued in slskd.
+- A Nicotine+ transfer that dead-ends (`Cancelled`, `User logged off`, `Connection timeout`, `Local file error`, ...) gets re-searched too, and a new source (if found) is queued in Nicotine+.
+
+Both directions use the failed release's key as the search text, prefer a result with a free upload slot, and take whichever other user offers the most matching files. A given (user, release) pairing that fails is backed off for 30 minutes before being retried, and searches are capped per poll cycle (`slskd_alt_search_max_per_run`) so a large batch of failures can't make one cycle take forever.
+
 ## Settings
 
 Configurable from Nicotine+'s plugin settings dialog:
@@ -58,6 +69,7 @@ Configurable from Nicotine+'s plugin settings dialog:
 | `slskd_api_url` | *(empty)* | Base URL of slskd's API, e.g. `http://localhost:5030/api/v0`. Empty disables slskd sync. |
 | `slskd_api_key` | *(empty)* | slskd API key, sent as the `X-API-Key` header. |
 | `slskd_sync_max_per_run` | `60` | Max files pushed to slskd per cycle, so a large backlog can't make one cycle run long. |
+| `slskd_alt_search_max_per_run` | `5` | Max alternative-source searches per cycle. Each search takes several seconds, so this bounds cycle time. |
 
 ## Notes
 

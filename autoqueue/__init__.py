@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import threading
 import time
 from urllib.parse import quote
@@ -18,14 +19,48 @@ AUDIO_EXTENSIONS = (
     '.ape', '.alac', '.aiff', '.opus',
 )
 
+# How long to back off retrying a (user, release) again after it failed
+# outright (e.g. the user is unreachable). Without this, a release from a
+# permanently-offline user gets retried every single poll cycle forever,
+# since a failed push/download never shows up as "known" on its own.
+PUSH_FAILURE_COOLDOWN = 1800
+
+# Statuses that mean a Nicotine+ transfer is dead and won't finish on its
+# own -- worth searching for a different source.
+NICOTINE_DEAD_STATUSES = {
+    'Cancelled', 'User logged off', 'Connection closed',
+    'Connection timeout', 'Download folder error', 'Local file error',
+}
+
+# Placeholder failure-tracking key for the Nicotine+ side (there's no
+# single "username" a dead Nicotine+ transfer belongs to once we're
+# looking for a replacement for it).
+NICOTINE_SIDE_KEY = '__nicotine__'
+
+
+# Matches generic multi-disc folder names ("CD1", "Disc 2", "DVD3", ...)
+# that collide across completely unrelated releases -- e.g. countless box
+# sets have a folder literally named "CD2".
+_GENERIC_DISC_RE = re.compile(r'^(cd|disc|disk|dvd)\s*\d{1,3}$', re.IGNORECASE)
+
 
 def _release_key(virtual_path):
     # Group by album/compilation folder name (or the track title itself
     # when there's no folder) instead of matching the exact (user, path)
     # pair -- avoids pulling the same release from two different sources
     # at once just because a different user happens to have it too.
-    parts = virtual_path.replace('/', '\\').split('\\')
-    name = parts[-2] if len(parts) >= 2 else parts[-1]
+    parts = [p for p in virtual_path.replace('/', '\\').split('\\') if p.strip()]
+    if len(parts) < 2:
+        return (parts[-1] if parts else '').strip().lower()
+
+    name = parts[-2]
+
+    # A bare disc-number folder isn't distinctive enough on its own (it
+    # matches any other release's same-numbered disc) -- fold in the
+    # parent above it too, if there is one.
+    if _GENERIC_DISC_RE.match(name.strip()) and len(parts) >= 3:
+        name = f"{parts[-3]}\\{name}"
+
     return name.strip().lower()
 
 
@@ -39,6 +74,7 @@ class Plugin(BasePlugin):
             'slskd_api_url': '',
             'slskd_api_key': '',
             'slskd_sync_max_per_run': 60,
+            'slskd_alt_search_max_per_run': 5,
         }
         self.metasettings = {
             'poll_interval': {
@@ -65,9 +101,23 @@ class Plugin(BasePlugin):
                 'type': 'int',
                 'minimum': 1,
             },
+            'slskd_alt_search_max_per_run': {
+                'description': (
+                    'Max number of alternative-source searches (for releases '
+                    'whose current source failed) per poll cycle. Each search '
+                    'takes several seconds, so this bounds how long a cycle '
+                    'can take.'
+                ),
+                'type': 'int',
+                'minimum': 0,
+            },
         }
         self.running = False
         self.thread = None
+        # (username, release) -> time.time() of last outright failure,
+        # so we back off instead of retrying every poll cycle.
+        self._slskd_push_failures = {}
+        self._alt_searches_this_cycle = 0
 
     def init(self):
         os.makedirs(INBOX_DIR, exist_ok=True)
@@ -82,11 +132,16 @@ class Plugin(BasePlugin):
     def _loop(self):
         while self.running:
             try:
+                self._alt_searches_this_cycle = 0
                 self._process_queue()
                 transfers = self._collect_transfers()
                 self._write_status(transfers)
                 self._sync_from_slskd(transfers)
                 self._sync_to_slskd(transfers)
+
+                api_url = self._slskd_api_url()
+                if api_url:
+                    self._retry_dead_nicotine_transfers(transfers, api_url)
             except Exception as e:
                 self.log(f"Auto Queue error: {e}")
 
@@ -255,12 +310,20 @@ class Plugin(BasePlugin):
 
         max_per_run = self.settings.get('slskd_sync_max_per_run', 60)
         added = 0
+        now = time.time()
 
         for (username, release), items in groups.items():
             if added >= max_per_run:
                 break
             if release in slskd_known_releases:
                 continue
+
+            failure_key = (username, release)
+            last_failure = self._slskd_push_failures.get(failure_key)
+            if last_failure and now - last_failure < PUSH_FAILURE_COOLDOWN:
+                continue
+
+            group_succeeded = False
 
             for t in items:
                 if added >= max_per_run:
@@ -274,9 +337,157 @@ class Plugin(BasePlugin):
                     if r.ok:
                         self.log(f"mirrored to slskd: {username} - {t['virtual_path']}")
                         added += 1
+                        group_succeeded = True
                     else:
                         self.log(f"slskd rejected {username} - {t['virtual_path']}: HTTP {r.status_code}")
                 except requests.RequestException as e:
                     self.log(f"failed to push {username} - {t['virtual_path']} to slskd: {e}")
 
+            if group_succeeded:
+                self._slskd_push_failures.pop(failure_key, None)
+            else:
+                # Nothing in this release got through -- likely an
+                # unreachable user. Back off instead of hammering it
+                # again next cycle, and try to find someone else who has
+                # the same release instead.
+                self._slskd_push_failures[failure_key] = now
+                self._try_alternative_source(api_url, release, exclude_user=username, target='slskd')
+
             slskd_known_releases.add(release)
+
+    # -- alternative-source search: when a release's current source fails,
+    # search slskd (the only side with a search API) for someone else who
+    # has the same release, and queue that instead. --
+
+    def _search_slskd(self, api_url, query, wait=6):
+        headers = self._slskd_headers()
+
+        resp = requests.post(f'{api_url}/searches', headers=headers,
+                              json={'searchText': query}, timeout=10)
+        resp.raise_for_status()
+        search_id = resp.json().get('id')
+        if not search_id:
+            return []
+
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(1)
+            state_resp = requests.get(f'{api_url}/searches/{search_id}', headers=headers, timeout=10)
+            if state_resp.ok and state_resp.json().get('isComplete'):
+                break
+
+        resp = requests.get(f'{api_url}/searches/{search_id}/responses', headers=headers, timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _find_alternative_source(self, search_results, release, exclude_user):
+        # Prefer whichever other user offers the most matching files
+        # (closest to a complete release) with a free upload slot.
+        best = None
+
+        for result in search_results:
+            user = result.get('username')
+            if not user or user == exclude_user:
+                continue
+
+            matches = [
+                f for f in result.get('files', [])
+                if _release_key(f.get('filename', '')) == release
+            ]
+            if not matches:
+                continue
+
+            rank = (result.get('hasFreeUploadSlot', False), len(matches))
+            if best is None or rank > best[0]:
+                best = (rank, user, matches)
+
+        if best is None:
+            return None
+
+        _, user, matches = best
+        return user, matches
+
+    def _try_alternative_source(self, api_url, release, exclude_user, target):
+        max_searches = self.settings.get('slskd_alt_search_max_per_run', 5)
+        if self._alt_searches_this_cycle >= max_searches:
+            return False
+
+        self._alt_searches_this_cycle += 1
+        search_text = release.replace('\\', ' ').strip()
+
+        try:
+            results = self._search_slskd(api_url, search_text)
+        except Exception as e:
+            self.log(f"alternative search failed for {release}: {e}")
+            return False
+
+        alternative = self._find_alternative_source(results, release, exclude_user)
+        if not alternative:
+            self.log(f"no alternative source found for {release}")
+            return False
+
+        alt_user, alt_files = alternative
+
+        if target == 'slskd':
+            url = f"{api_url}/transfers/downloads/{quote(alt_user, safe='')}"
+            payload = [{'filename': f['filename'], 'size': f.get('size', 0)} for f in alt_files]
+
+            try:
+                r = requests.post(url, headers=self._slskd_headers(), json=payload, timeout=5)
+            except requests.RequestException as e:
+                self.log(f"failed to push alternative source {alt_user} for {release} to slskd: {e}")
+                return False
+
+            if r.ok:
+                self.log(f"found alternative source for {release}: {alt_user} ({len(alt_files)} files) -> slskd")
+                return True
+
+            self.log(f"alternative source {alt_user} for {release} also rejected by slskd: HTTP {r.status_code}")
+            return False
+
+        # target == 'nicotine'
+        queued_any = False
+        for f in alt_files:
+            try:
+                self.core.downloads.enqueue_download(alt_user, f['filename'], size=f.get('size', 0))
+                queued_any = True
+            except Exception as e:
+                self.log(f"failed to queue alternative {alt_user} - {f['filename']}: {e}")
+
+        if queued_any:
+            self.log(f"found alternative source for {release}: {alt_user} ({len(alt_files)} files) -> Nicotine+")
+
+        return queued_any
+
+    def _retry_dead_nicotine_transfers(self, known_transfers, api_url):
+        # A download Nicotine+ already has can also be dead-ended (peer
+        # logged off, connection dropped, ...) regardless of whether it
+        # originated locally or was mirrored in from slskd. Search for a
+        # different source for it too.
+        now = time.time()
+        seen_releases = set()
+
+        for t in known_transfers:
+            if t['status'] not in NICOTINE_DEAD_STATUSES:
+                continue
+            if not t['virtual_path'].lower().endswith(AUDIO_EXTENSIONS):
+                continue
+
+            release = _release_key(t['virtual_path'])
+            if release in seen_releases:
+                continue
+            seen_releases.add(release)
+
+            failure_key = (NICOTINE_SIDE_KEY, release)
+            last_failure = self._slskd_push_failures.get(failure_key)
+            if last_failure and now - last_failure < PUSH_FAILURE_COOLDOWN:
+                continue
+
+            found = self._try_alternative_source(
+                api_url, release, exclude_user=t['username'], target='nicotine'
+            )
+
+            if not found:
+                self._slskd_push_failures[failure_key] = now
+            else:
+                self._slskd_push_failures.pop(failure_key, None)
