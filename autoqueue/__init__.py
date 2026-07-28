@@ -43,6 +43,25 @@ NICOTINE_SIDE_KEY = '__nicotine__'
 # sets have a folder literally named "CD2".
 _GENERIC_DISC_RE = re.compile(r'^(cd|disc|disk|dvd)\s*\d{1,3}$', re.IGNORECASE)
 
+# Strips a leading track-number token ("09 - ", "01. ", "CD1-09 ", ...) off
+# a filename so what's left is the actual title/artist text -- the part
+# that's actually worth sending to a Soulseek search and comparing against
+# other peers' copies of the same track.
+_TRACK_PREFIX_RE = re.compile(
+    r'^\s*(?:cd\s*\d+\s*[-_.]*\s*)?\d{1,3}[\s\-_.\)]+\s*', re.IGNORECASE,
+)
+
+
+def _track_title(filename):
+    base = filename.replace('/', '\\').rsplit('\\', 1)[-1]
+    base = os.path.splitext(base)[0]
+    base = _TRACK_PREFIX_RE.sub('', base, count=1)
+    return base.strip()
+
+
+def _track_key(filename):
+    return _track_title(filename).lower()
+
 
 def _release_key(virtual_path):
     # Group by album/compilation folder name (or the track title itself
@@ -351,7 +370,11 @@ class Plugin(BasePlugin):
                 # again next cycle, and try to find someone else who has
                 # the same release instead.
                 self._slskd_push_failures[failure_key] = now
-                self._try_alternative_source(api_url, release, exclude_user=username, target='slskd')
+                sample_filenames = [t['virtual_path'] for t in items]
+                self._try_alternative_source(
+                    api_url, release, exclude_user=username, target='slskd',
+                    sample_filenames=sample_filenames,
+                )
 
             slskd_known_releases.add(release)
 
@@ -380,9 +403,14 @@ class Plugin(BasePlugin):
         resp.raise_for_status()
         return resp.json()
 
-    def _find_alternative_source(self, search_results, release, exclude_user):
-        # Prefer whichever other user offers the most matching files
-        # (closest to a complete release) with a free upload slot.
+    def _find_alternative_source(self, search_results, track_keys, exclude_user, release):
+        # Prefer whichever other user offers the most matching tracks
+        # (closest to a complete release) with a free upload slot. Match
+        # on track title rather than folder path -- different uploaders
+        # rip the same release into completely different folder layouts,
+        # so the folder name is not something we can compare across peers.
+        # (Falls back to folder-key matching if no track titles were
+        # given to match against.)
         best = None
 
         for result in search_results:
@@ -390,10 +418,16 @@ class Plugin(BasePlugin):
             if not user or user == exclude_user:
                 continue
 
-            matches = [
-                f for f in result.get('files', [])
-                if _release_key(f.get('filename', '')) == release
-            ]
+            if track_keys:
+                matches = [
+                    f for f in result.get('files', [])
+                    if _track_key(f.get('filename', '')) in track_keys
+                ]
+            else:
+                matches = [
+                    f for f in result.get('files', [])
+                    if _release_key(f.get('filename', '')) == release
+                ]
             if not matches:
                 continue
 
@@ -407,21 +441,35 @@ class Plugin(BasePlugin):
         _, user, matches = best
         return user, matches
 
-    def _try_alternative_source(self, api_url, release, exclude_user, target):
+    def _try_alternative_source(self, api_url, release, exclude_user, target, sample_filenames=()):
         max_searches = self.settings.get('slskd_alt_search_max_per_run', 5)
-        if self._alt_searches_this_cycle >= max_searches:
-            return False
 
-        self._alt_searches_this_cycle += 1
-        search_text = release.replace('\\', ' ').strip()
+        sample_filenames = [f for f in sample_filenames if _track_title(f)]
+        track_keys = {_track_key(f) for f in sample_filenames}
+        # Try a few different tracks from the release as search queries --
+        # one mistagged/rare track shouldn't sink the whole release, and a
+        # peer might not have every track we're looking for.
+        queries = sample_filenames[:3] or [release]
 
-        try:
-            results = self._search_slskd(api_url, search_text)
-        except Exception as e:
-            self.log(f"alternative search failed for {release}: {e}")
-            return False
+        alternative = None
+        for query_file in queries:
+            if self._alt_searches_this_cycle >= max_searches:
+                break
+            self._alt_searches_this_cycle += 1
 
-        alternative = self._find_alternative_source(results, release, exclude_user)
+            search_text = _track_title(query_file) if query_file in sample_filenames \
+                else release.replace('\\', ' ').strip()
+
+            try:
+                results = self._search_slskd(api_url, search_text)
+            except Exception as e:
+                self.log(f"alternative search failed for '{search_text}' ({release}): {e}")
+                continue
+
+            alternative = self._find_alternative_source(results, track_keys, exclude_user, release)
+            if alternative:
+                break
+
         if not alternative:
             self.log(f"no alternative source found for {release}")
             return False
@@ -467,10 +515,15 @@ class Plugin(BasePlugin):
         now = time.time()
         seen_releases = set()
 
-        for t in known_transfers:
+        audio_transfers = [
+            t for t in known_transfers if t['virtual_path'].lower().endswith(AUDIO_EXTENSIONS)
+        ]
+        release_filenames = {}
+        for t in audio_transfers:
+            release_filenames.setdefault(_release_key(t['virtual_path']), []).append(t['virtual_path'])
+
+        for t in audio_transfers:
             if t['status'] not in NICOTINE_DEAD_STATUSES:
-                continue
-            if not t['virtual_path'].lower().endswith(AUDIO_EXTENSIONS):
                 continue
 
             release = _release_key(t['virtual_path'])
@@ -484,7 +537,8 @@ class Plugin(BasePlugin):
                 continue
 
             found = self._try_alternative_source(
-                api_url, release, exclude_user=t['username'], target='nicotine'
+                api_url, release, exclude_user=t['username'], target='nicotine',
+                sample_filenames=release_filenames[release],
             )
 
             if not found:
