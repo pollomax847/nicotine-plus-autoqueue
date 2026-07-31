@@ -342,6 +342,21 @@ class Plugin(BasePlugin):
             if last_failure and now - last_failure < PUSH_FAILURE_COOLDOWN:
                 continue
 
+            # If Nicotine+ already knows this source is dead (peer logged
+            # off, connection dropped, ...), pushing to slskd is a
+            # guaranteed HTTP 500 ("user appears to be offline") -- skip
+            # straight to searching for a different source instead of
+            # spamming the log with failures we already know about.
+            if all(t['status'] in NICOTINE_DEAD_STATUSES for t in items):
+                self._slskd_push_failures[failure_key] = now
+                sample_filenames = [t['virtual_path'] for t in items]
+                self._try_alternative_source(
+                    api_url, release, exclude_user=username, target='slskd',
+                    sample_filenames=sample_filenames,
+                )
+                slskd_known_releases.add(release)
+                continue
+
             group_succeeded = False
 
             for t in items:
@@ -358,7 +373,10 @@ class Plugin(BasePlugin):
                         added += 1
                         group_succeeded = True
                     else:
-                        self.log(f"slskd rejected {username} - {t['virtual_path']}: HTTP {r.status_code}")
+                        self.log(
+                            f"slskd rejected {username} - {t['virtual_path']}: "
+                            f"HTTP {r.status_code} {r.text.strip()}"
+                        )
                 except requests.RequestException as e:
                     self.log(f"failed to push {username} - {t['virtual_path']} to slskd: {e}")
 
@@ -490,7 +508,10 @@ class Plugin(BasePlugin):
                 self.log(f"found alternative source for {release}: {alt_user} ({len(alt_files)} files) -> slskd")
                 return True
 
-            self.log(f"alternative source {alt_user} for {release} also rejected by slskd: HTTP {r.status_code}")
+            self.log(
+                f"alternative source {alt_user} for {release} also rejected by slskd: "
+                f"HTTP {r.status_code} {r.text.strip()}"
+            )
             return False
 
         # target == 'nicotine'
