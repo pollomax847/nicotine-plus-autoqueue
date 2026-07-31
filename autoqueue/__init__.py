@@ -1,9 +1,11 @@
 import fcntl
 import json
+import math
 import os
 import re
 import threading
 import time
+import unicodedata
 from urllib.parse import quote
 
 import requests
@@ -43,6 +45,19 @@ NICOTINE_SIDE_KEY = '__nicotine__'
 # sets have a folder literally named "CD2".
 _GENERIC_DISC_RE = re.compile(r'^(cd|disc|disk|dvd)\s*\d{1,3}$', re.IGNORECASE)
 
+# Matches a folder made up of nothing but disc-number tokens and connectors
+# ("CD1 & CD2", "CD1-CD2", "Disc 1 & Disc 2", ...). Just as collision-prone
+# as a bare "CD2" -- plenty of unrelated box sets split their discs into
+# pairs the same way -- so it needs the same "keep climbing" treatment.
+_DISC_TOKEN_RE = re.compile(r'(?:cd|disc|disk|dvd)\s*\d{1,3}', re.IGNORECASE)
+_CONNECTOR_ONLY_RE = re.compile(r'^[\s&+\-,/]*$')
+
+
+def _is_generic_disc_group(name):
+    if not _DISC_TOKEN_RE.search(name):
+        return False
+    return bool(_CONNECTOR_ONLY_RE.match(_DISC_TOKEN_RE.sub('', name)))
+
 # Strips a leading track-number token ("09 - ", "01. ", "CD1-09 ", ...) off
 # a filename so what's left is the actual title/artist text -- the part
 # that's actually worth sending to a Soulseek search and comparing against
@@ -59,8 +74,29 @@ def _track_title(filename):
     return base.strip()
 
 
-def _track_key(filename):
-    return _track_title(filename).lower()
+_WORD_RE = re.compile(r'[a-z0-9]+')
+
+
+def _track_tokens(filename):
+    # A normalized, order-independent "fingerprint" of a track title:
+    # different uploaders write the same song as "Title - Artist" or
+    # "Artist - Title", with straight or curly apostrophes, accented or
+    # plain letters, parentheses or brackets -- none of that should stop
+    # two copies of the same track from being recognised as the same.
+    title = _track_title(filename)
+    decomposed = unicodedata.normalize('NFKD', title)
+    stripped = ''.join(c for c in decomposed if not unicodedata.combining(c))
+    return frozenset(w for w in _WORD_RE.findall(stripped.lower()) if len(w) >= 2)
+
+
+def _tokens_match(candidate_tokens, target_tokens, threshold=0.7):
+    # Candidate may carry extra words (format tags, remix credits, box-set
+    # names, ...) -- what matters is that it contains most of the target
+    # track's own words, regardless of order.
+    if not target_tokens or not candidate_tokens:
+        return False
+    overlap = len(candidate_tokens & target_tokens)
+    return overlap >= max(2, math.ceil(len(target_tokens) * threshold))
 
 
 def _release_key(virtual_path):
@@ -72,13 +108,28 @@ def _release_key(virtual_path):
     if len(parts) < 2:
         return (parts[-1] if parts else '').strip().lower()
 
-    name = parts[-2]
+    # A bare disc-number folder ("CD1") isn't distinctive on its own --
+    # keep it (it still tells CD1 apart from CD2 of the same release) but
+    # look further up for the name that actually identifies the release.
+    disc_part = None
+    idx = len(parts) - 2
 
-    # A bare disc-number folder isn't distinctive enough on its own (it
-    # matches any other release's same-numbered disc) -- fold in the
-    # parent above it too, if there is one.
-    if _GENERIC_DISC_RE.match(name.strip()) and len(parts) >= 3:
-        name = f"{parts[-3]}\\{name}"
+    if _GENERIC_DISC_RE.match(parts[idx].strip()):
+        disc_part = parts[idx]
+        idx -= 1
+
+    # Keep climbing past folders that are themselves just disc tokens and
+    # connectors ("CD1 & CD2", "CD1-CD2", ...) -- those collide across
+    # completely unrelated box sets just as much as a bare "CD1" does.
+    while idx >= 0 and _is_generic_disc_group(parts[idx].strip()):
+        idx -= 1
+
+    if idx < 0:
+        name = disc_part or parts[-2]
+    elif disc_part:
+        name = f"{parts[idx]}\\{disc_part}"
+    else:
+        name = parts[idx]
 
     return name.strip().lower()
 
@@ -94,6 +145,7 @@ class Plugin(BasePlugin):
             'slskd_api_key': '',
             'slskd_sync_max_per_run': 60,
             'slskd_alt_search_max_per_run': 5,
+            'slskd_alt_search_wait_seconds': 30,
         }
         self.metasettings = {
             'poll_interval': {
@@ -124,11 +176,22 @@ class Plugin(BasePlugin):
                 'description': (
                     'Max number of alternative-source searches (for releases '
                     'whose current source failed) per poll cycle. Each search '
-                    'takes several seconds, so this bounds how long a cycle '
-                    'can take.'
+                    'waits up to slskd_alt_search_wait_seconds, so this bounds '
+                    'how long a cycle can take.'
                 ),
                 'type': 'int',
                 'minimum': 0,
+            },
+            'slskd_alt_search_wait_seconds': {
+                'description': (
+                    'How long to wait for slskd search responses to come in '
+                    'before picking an alternative source. Real searches on '
+                    'a popular track commonly take 30-60+ seconds to gather '
+                    'most of their responses -- cutting this too short means '
+                    'missing peers who would otherwise have been found.'
+                ),
+                'type': 'int',
+                'minimum': 1,
             },
         }
         self.running = False
@@ -400,7 +463,7 @@ class Plugin(BasePlugin):
     # search slskd (the only side with a search API) for someone else who
     # has the same release, and queue that instead. --
 
-    def _search_slskd(self, api_url, query, wait=6):
+    def _search_slskd(self, api_url, query, wait=30):
         headers = self._slskd_headers()
 
         resp = requests.post(f'{api_url}/searches', headers=headers,
@@ -421,12 +484,65 @@ class Plugin(BasePlugin):
         resp.raise_for_status()
         return resp.json()
 
-    def _find_alternative_source(self, search_results, track_keys, exclude_user, release):
+    def _track_already_shared(self, track_tokens):
+        # Reuses Nicotine+'s own local share word index (the same one it
+        # uses to answer other peers' searches) to check whether we
+        # already have a matching track sitting in our own shares --
+        # no point searching the network for a replacement we already have.
+        if not track_tokens:
+            return False
+
+        try:
+            shares = self.core.shares
+            word_index = shares.share_dbs.get('words')
+            file_path_index = shares.file_path_index
+        except Exception:
+            return False
+
+        if not word_index or not file_path_index:
+            return False
+
+        # Narrow candidates down using the rarest (longest) words first,
+        # same strategy Nicotine+ itself uses -- keeps this fast even
+        # against a share with hundreds of thousands of files.
+        indices = None
+        for word in sorted(track_tokens, key=len, reverse=True):
+            word_indices = word_index.get(word)
+            if not word_indices:
+                continue
+            indices = set(word_indices) if indices is None else (indices & set(word_indices))
+            if indices and len(indices) <= 20:
+                break
+
+        if not indices:
+            return False
+
+        public_files = shares.share_dbs.get('public_files', {})
+        buddy_files = shares.share_dbs.get('buddy_files', {})
+        trusted_files = shares.share_dbs.get('trusted_files', {})
+
+        for index in indices:
+            if index >= len(file_path_index):
+                continue
+
+            real_path = file_path_index[index]
+            fileinfo = public_files.get(real_path) or buddy_files.get(real_path) or trusted_files.get(real_path)
+            if not fileinfo:
+                continue
+
+            if _tokens_match(_track_tokens(fileinfo[0]), track_tokens):
+                return True
+
+        return False
+
+    def _find_alternative_source(self, search_results, track_token_sets, exclude_user, release):
         # Prefer whichever other user offers the most matching tracks
         # (closest to a complete release) with a free upload slot. Match
-        # on track title rather than folder path -- different uploaders
-        # rip the same release into completely different folder layouts,
-        # so the folder name is not something we can compare across peers.
+        # on normalized track-title word overlap rather than an exact
+        # string or folder path -- different uploaders write the same
+        # song as "Title - Artist" or "Artist - Title", with different
+        # apostrophes/accents/brackets, so exact matching almost never
+        # hits even when the file is genuinely the same track.
         # (Falls back to folder-key matching if no track titles were
         # given to match against.)
         best = None
@@ -436,10 +552,13 @@ class Plugin(BasePlugin):
             if not user or user == exclude_user:
                 continue
 
-            if track_keys:
+            if track_token_sets:
                 matches = [
                     f for f in result.get('files', [])
-                    if _track_key(f.get('filename', '')) in track_keys
+                    if any(
+                        _tokens_match(_track_tokens(f.get('filename', '')), target)
+                        for target in track_token_sets
+                    )
                 ]
             else:
                 matches = [
@@ -463,7 +582,21 @@ class Plugin(BasePlugin):
         max_searches = self.settings.get('slskd_alt_search_max_per_run', 5)
 
         sample_filenames = [f for f in sample_filenames if _track_title(f)]
-        track_keys = {_track_key(f) for f in sample_filenames}
+
+        if sample_filenames:
+            # Don't spend a search (and a download slot) chasing a
+            # replacement for a track we already have sitting in our own
+            # shares -- only look for whichever of these tracks are
+            # actually missing.
+            sample_filenames = [
+                f for f in sample_filenames
+                if not self._track_already_shared(_track_tokens(f))
+            ]
+            if not sample_filenames:
+                self.log(f"already have {release} in local shares, skipping alternative search")
+                return False
+
+        track_token_sets = [_track_tokens(f) for f in sample_filenames]
         # Try a few different tracks from the release as search queries --
         # one mistagged/rare track shouldn't sink the whole release, and a
         # peer might not have every track we're looking for.
@@ -478,13 +611,15 @@ class Plugin(BasePlugin):
             search_text = _track_title(query_file) if query_file in sample_filenames \
                 else release.replace('\\', ' ').strip()
 
+            wait = self.settings.get('slskd_alt_search_wait_seconds', 30)
+
             try:
-                results = self._search_slskd(api_url, search_text)
+                results = self._search_slskd(api_url, search_text, wait=wait)
             except Exception as e:
                 self.log(f"alternative search failed for '{search_text}' ({release}): {e}")
                 continue
 
-            alternative = self._find_alternative_source(results, track_keys, exclude_user, release)
+            alternative = self._find_alternative_source(results, track_token_sets, exclude_user, release)
             if alternative:
                 break
 
