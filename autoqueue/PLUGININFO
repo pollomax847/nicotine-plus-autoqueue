@@ -1,4 +1,4 @@
-Version = "1.0"
+Version = "1.1"
 Authors = ["paulceline"]
 Name = "Auto Queue"
-Description = "Watches ~/nicotine_inbox/queue.json for [username, virtual_path] entries dropped by external programs (e.g. Headphones) and queues them as Nicotine+ downloads. Also writes ~/nicotine_inbox/status.json with the live state of all transfers so those external programs can track completion."
+Description = "Watches ~/nicotine_inbox/queue.json for [username, virtual_path] entries dropped by external programs (e.g. Headphones) and queues them as Nicotine+ downloads. Also writes ~/nicotine_inbox/status.json with the live state of all transfers so those external programs can track completion. Optionally syncs downloads both ways with a slskd instance."
