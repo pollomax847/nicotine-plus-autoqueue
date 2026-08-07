@@ -199,6 +199,12 @@ class Plugin(BasePlugin):
         # (username, release) -> time.time() of last outright failure,
         # so we back off instead of retrying every poll cycle.
         self._slskd_push_failures = {}
+        # (username, release) -> time.time() of last mirror attempt from
+        # slskd into Nicotine+. enqueue_download() not raising doesn't mean
+        # the transfer actually materializes (e.g. the peer is unreachable)
+        # -- without this, a release that never shows up in known_transfers
+        # gets re-enqueued every single poll cycle forever.
+        self._slskd_mirror_attempts = {}
         self._alt_searches_this_cycle = 0
 
     def init(self):
@@ -319,6 +325,8 @@ class Plugin(BasePlugin):
             self.log(f"failed to fetch slskd downloads: {e}")
             return
 
+        now = time.time()
+
         for transfer in slskd_downloads:
             user = transfer.get('username')
             if not user:
@@ -343,6 +351,13 @@ class Plugin(BasePlugin):
                     release = _release_key(filename)
                     if release in known_releases:
                         continue
+
+                    attempt_key = (user, release)
+                    last_attempt = self._slskd_mirror_attempts.get(attempt_key)
+                    if last_attempt and now - last_attempt < PUSH_FAILURE_COOLDOWN:
+                        continue
+
+                    self._slskd_mirror_attempts[attempt_key] = now
 
                     try:
                         self.core.downloads.enqueue_download(user, filename, size=file.get('size', 0))
@@ -692,12 +707,16 @@ class Plugin(BasePlugin):
             if last_failure and now - last_failure < PUSH_FAILURE_COOLDOWN:
                 continue
 
-            found = self._try_alternative_source(
+            self._try_alternative_source(
                 api_url, release, exclude_user=t['username'], target='nicotine',
                 sample_filenames=release_filenames[release],
             )
 
-            if not found:
-                self._slskd_push_failures[failure_key] = now
-            else:
-                self._slskd_push_failures.pop(failure_key, None)
+            # The original dead transfer never disappears from Nicotine+'s
+            # history on its own, so it'd be found again next cycle no
+            # matter what -- always cool down (even on success), or a
+            # successful find just gets re-searched and re-queued into
+            # Nicotine+ again and again every cycle, downloading the same
+            # replacement file repeatedly instead of giving it time to
+            # actually finish.
+            self._slskd_push_failures[failure_key] = now
