@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 import requests
 
+from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
 
 INBOX_DIR = os.path.expanduser('~/nicotine_inbox')
@@ -26,6 +27,13 @@ AUDIO_EXTENSIONS = (
 # permanently-offline user gets retried every single poll cycle forever,
 # since a failed push/download never shows up as "known" on its own.
 PUSH_FAILURE_COOLDOWN = 1800
+
+# How long to back off after successfully finding a replacement source.
+# A dead original transfer never disappears from Nicotine+'s history on
+# its own, so without a long cooldown here, the exact same replacement
+# gets re-found and re-downloaded on a loop every PUSH_FAILURE_COOLDOWN --
+# this gives it real time to actually finish before reconsidering it.
+PUSH_SUCCESS_COOLDOWN = 21600
 
 # Statuses that mean a Nicotine+ transfer is dead and won't finish on its
 # own -- worth searching for a different source.
@@ -206,6 +214,20 @@ class Plugin(BasePlugin):
         # gets re-enqueued every single poll cycle forever.
         self._slskd_mirror_attempts = {}
         self._alt_searches_this_cycle = 0
+        # Releases already given an alternative-source search this cycle --
+        # _sync_to_slskd's dead-source branch and _retry_dead_nicotine_transfers
+        # both watch for the same dead Nicotine+ transfers, so without this
+        # they'd each independently find and queue the same replacement
+        # (once via slskd, once directly in Nicotine+) in the same cycle.
+        self._alt_search_handled_this_cycle = set()
+        # release -> (target, expiry) for releases just resolved via
+        # alternative-source search. _sync_from_slskd and _sync_to_slskd's
+        # normal (non-dead) push both mirror *any* pending download to the
+        # other client for resilience -- but a replacement we just found on
+        # purpose for exactly one target shouldn't immediately get mirrored
+        # to the other one too, doubling the bandwidth for what was already
+        # a fallback.
+        self._alt_source_resolved = {}
 
     def init(self):
         os.makedirs(INBOX_DIR, exist_ok=True)
@@ -221,6 +243,7 @@ class Plugin(BasePlugin):
         while self.running:
             try:
                 self._alt_searches_this_cycle = 0
+                self._alt_search_handled_this_cycle = set()
                 self._process_queue()
                 transfers = self._collect_transfers()
                 self._write_status(transfers)
@@ -352,6 +375,12 @@ class Plugin(BasePlugin):
                     if release in known_releases:
                         continue
 
+                    resolved = self._alt_source_resolved.get(release)
+                    if resolved and resolved[0] == 'slskd' and now < resolved[1]:
+                        # We deliberately routed this replacement to slskd
+                        # only -- don't also duplicate it into Nicotine+.
+                        continue
+
                     attempt_key = (user, release)
                     last_attempt = self._slskd_mirror_attempts.get(attempt_key)
                     if last_attempt and now - last_attempt < PUSH_FAILURE_COOLDOWN:
@@ -415,9 +444,15 @@ class Plugin(BasePlugin):
             if release in slskd_known_releases:
                 continue
 
+            resolved = self._alt_source_resolved.get(release)
+            if resolved and resolved[0] == 'nicotine' and now < resolved[1]:
+                # We deliberately routed this replacement to Nicotine+
+                # only -- don't also duplicate it into slskd.
+                continue
+
             failure_key = (username, release)
-            last_failure = self._slskd_push_failures.get(failure_key)
-            if last_failure and now - last_failure < PUSH_FAILURE_COOLDOWN:
+            expiry = self._slskd_push_failures.get(failure_key)
+            if expiry and now < expiry:
                 continue
 
             # If Nicotine+ already knows this source is dead (peer logged
@@ -426,12 +461,17 @@ class Plugin(BasePlugin):
             # straight to searching for a different source instead of
             # spamming the log with failures we already know about.
             if all(t['status'] in NICOTINE_DEAD_STATUSES for t in items):
-                self._slskd_push_failures[failure_key] = now
+                if release in self._alt_search_handled_this_cycle:
+                    continue
+                self._alt_search_handled_this_cycle.add(release)
+
                 sample_filenames = [t['virtual_path'] for t in items]
-                self._try_alternative_source(
+                found = self._try_alternative_source(
                     api_url, release, exclude_user=username, target='slskd',
                     sample_filenames=sample_filenames,
                 )
+                cooldown = PUSH_SUCCESS_COOLDOWN if found else PUSH_FAILURE_COOLDOWN
+                self._slskd_push_failures[failure_key] = now + cooldown
                 slskd_known_releases.add(release)
                 continue
 
@@ -460,17 +500,19 @@ class Plugin(BasePlugin):
 
             if group_succeeded:
                 self._slskd_push_failures.pop(failure_key, None)
-            else:
+            elif release not in self._alt_search_handled_this_cycle:
                 # Nothing in this release got through -- likely an
                 # unreachable user. Back off instead of hammering it
                 # again next cycle, and try to find someone else who has
                 # the same release instead.
-                self._slskd_push_failures[failure_key] = now
+                self._alt_search_handled_this_cycle.add(release)
                 sample_filenames = [t['virtual_path'] for t in items]
-                self._try_alternative_source(
+                found = self._try_alternative_source(
                     api_url, release, exclude_user=username, target='slskd',
                     sample_filenames=sample_filenames,
                 )
+                cooldown = PUSH_SUCCESS_COOLDOWN if found else PUSH_FAILURE_COOLDOWN
+                self._slskd_push_failures[failure_key] = now + cooldown
 
             slskd_known_releases.add(release)
 
@@ -504,9 +546,36 @@ class Plugin(BasePlugin):
         # uses to answer other peers' searches) to check whether we
         # already have a matching track sitting in our own shares --
         # no point searching the network for a replacement we already have.
+        #
+        # shares.py's Database class (the .dbn files) has no locking and
+        # assumes it's only ever touched from Nicotine+'s main thread. We
+        # run on our own background thread, so reading share_dbs directly
+        # here would race with Nicotine+'s own reads (incoming searches)
+        # and with the share_dbs swap after a rescan -- that race produced
+        # real on-disk corruption (UnpicklingError: invalid load key).
+        # Marshal the actual lookup onto the main thread instead.
         if not track_tokens:
             return False
 
+        done = threading.Event()
+        found = [False]
+
+        def _run():
+            try:
+                found[0] = self._lookup_already_shared(track_tokens)
+            finally:
+                done.set()
+
+        events.invoke_main_thread(_run)
+
+        if not done.wait(timeout=10):
+            self.log("Auto Queue: timed out checking local shares, assuming not shared")
+            return False
+
+        return found[0]
+
+    def _lookup_already_shared(self, track_tokens):
+        # Only ever called on the main thread via _track_already_shared.
         try:
             shares = self.core.shares
             word_index = shares.share_dbs.get('words')
@@ -545,7 +614,11 @@ class Plugin(BasePlugin):
             if not fileinfo:
                 continue
 
-            if _tokens_match(_track_tokens(fileinfo[0]), track_tokens):
+            virtual_name = fileinfo[0]
+            if not virtual_name.lower().endswith(AUDIO_EXTENSIONS):
+                continue
+
+            if _tokens_match(_track_tokens(virtual_name), track_tokens):
                 return True
 
         return False
@@ -567,9 +640,14 @@ class Plugin(BasePlugin):
             if not user or user == exclude_user:
                 continue
 
+            candidates = [
+                f for f in result.get('files', [])
+                if f.get('filename', '').lower().endswith(AUDIO_EXTENSIONS)
+            ]
+
             if track_token_sets:
                 matches = [
-                    f for f in result.get('files', [])
+                    f for f in candidates
                     if any(
                         _tokens_match(_track_tokens(f.get('filename', '')), target)
                         for target in track_token_sets
@@ -577,7 +655,7 @@ class Plugin(BasePlugin):
                 ]
             else:
                 matches = [
-                    f for f in result.get('files', [])
+                    f for f in candidates
                     if _release_key(f.get('filename', '')) == release
                 ]
             if not matches:
@@ -656,6 +734,7 @@ class Plugin(BasePlugin):
 
             if r.ok:
                 self.log(f"found alternative source for {release}: {alt_user} ({len(alt_files)} files) -> slskd")
+                self._alt_source_resolved[release] = ('slskd', time.time() + PUSH_SUCCESS_COOLDOWN)
                 return True
 
             self.log(
@@ -675,6 +754,7 @@ class Plugin(BasePlugin):
 
         if queued_any:
             self.log(f"found alternative source for {release}: {alt_user} ({len(alt_files)} files) -> Nicotine+")
+            self._alt_source_resolved[release] = ('nicotine', time.time() + PUSH_SUCCESS_COOLDOWN)
 
         return queued_any
 
@@ -703,20 +783,27 @@ class Plugin(BasePlugin):
             seen_releases.add(release)
 
             failure_key = (NICOTINE_SIDE_KEY, release)
-            last_failure = self._slskd_push_failures.get(failure_key)
-            if last_failure and now - last_failure < PUSH_FAILURE_COOLDOWN:
+            expiry = self._slskd_push_failures.get(failure_key)
+            if expiry and now < expiry:
                 continue
 
-            self._try_alternative_source(
+            if release in self._alt_search_handled_this_cycle:
+                # _sync_to_slskd already searched for this exact release
+                # this cycle (it watches the same dead transfers) -- don't
+                # queue a second, redundant copy of whatever it found.
+                continue
+            self._alt_search_handled_this_cycle.add(release)
+
+            found = self._try_alternative_source(
                 api_url, release, exclude_user=t['username'], target='nicotine',
                 sample_filenames=release_filenames[release],
             )
 
             # The original dead transfer never disappears from Nicotine+'s
             # history on its own, so it'd be found again next cycle no
-            # matter what -- always cool down (even on success), or a
-            # successful find just gets re-searched and re-queued into
-            # Nicotine+ again and again every cycle, downloading the same
-            # replacement file repeatedly instead of giving it time to
-            # actually finish.
-            self._slskd_push_failures[failure_key] = now
+            # matter what -- cool down (longer on success) or a successful
+            # find just gets re-searched and re-queued into Nicotine+
+            # again and again, downloading the same replacement file
+            # repeatedly instead of giving it time to actually finish.
+            cooldown = PUSH_SUCCESS_COOLDOWN if found else PUSH_FAILURE_COOLDOWN
+            self._slskd_push_failures[failure_key] = now + cooldown
