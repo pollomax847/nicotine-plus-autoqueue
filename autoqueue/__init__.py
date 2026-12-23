@@ -47,6 +47,17 @@ NICOTINE_DEAD_STATUSES = {
 # looking for a replacement for it).
 NICOTINE_SIDE_KEY = '__nicotine__'
 
+# slskd file states meaning slskd gave up on the file without getting it.
+# Only these get handed over to Nicotine+ as a fallback -- while slskd is
+# still requesting/queued/downloading, or once it succeeded, Nicotine+
+# leaves the file alone (otherwise both clients download the same track
+# from the same peer at once). "Completed, Cancelled" isn't included: a
+# cancel is a deliberate decision (by you or soularr), not a failure.
+SLSKD_FAILED_STATES = {
+    'Completed, TimedOut', 'Completed, Errored',
+    'Completed, Rejected', 'Completed, Aborted',
+}
+
 
 # Matches generic multi-disc folder names ("CD1", "Disc 2", "DVD3", ...)
 # that collide across completely unrelated releases -- e.g. countless box
@@ -105,6 +116,16 @@ def _tokens_match(candidate_tokens, target_tokens, threshold=0.7):
         return False
     overlap = len(candidate_tokens & target_tokens)
     return overlap >= max(2, math.ceil(len(target_tokens) * threshold))
+
+
+def _same_track(a_tokens, b_tokens):
+    if not a_tokens or not b_tokens:
+        return False
+    return a_tokens == b_tokens or _tokens_match(a_tokens, b_tokens) or _tokens_match(b_tokens, a_tokens)
+
+
+def _has_track(token_sets, tokens):
+    return any(_same_track(tokens, other) for other in token_sets)
 
 
 def _release_key(virtual_path):
@@ -174,8 +195,9 @@ class Plugin(BasePlugin):
             },
             'slskd_sync_max_per_run': {
                 'description': (
-                    'Max number of files pushed to slskd per poll cycle. '
-                    'Keeps a big backlog from making one cycle run long.'
+                    'Max number of files slskd failed to get that are handed '
+                    'over to Nicotine+ per poll cycle. Keeps a big backlog '
+                    'from making one cycle run long.'
                 ),
                 'type': 'int',
                 'minimum': 1,
@@ -221,13 +243,15 @@ class Plugin(BasePlugin):
         # (once via slskd, once directly in Nicotine+) in the same cycle.
         self._alt_search_handled_this_cycle = set()
         # release -> (target, expiry) for releases just resolved via
-        # alternative-source search. _sync_from_slskd and _sync_to_slskd's
-        # normal (non-dead) push both mirror *any* pending download to the
-        # other client for resilience -- but a replacement we just found on
-        # purpose for exactly one target shouldn't immediately get mirrored
-        # to the other one too, doubling the bandwidth for what was already
-        # a fallback.
+        # alternative-source search. A replacement we just found on purpose
+        # for exactly one client shouldn't be handed to the other one too.
         self._alt_source_resolved = {}
+        # (username, filename) of failed slskd files already handed to
+        # Nicotine+ (or found to need no hand-off). slskd keeps failed
+        # entries in its list until cleared, so without this the same
+        # failure would be handed over again once Nicotine+'s copy is done
+        # and cleared from its transfer list.
+        self._slskd_fallback_done = set()
 
     def init(self):
         os.makedirs(INBOX_DIR, exist_ok=True)
@@ -247,12 +271,18 @@ class Plugin(BasePlugin):
                 self._process_queue()
                 transfers = self._collect_transfers()
                 self._write_status(transfers)
-                self._sync_from_slskd(transfers)
-                self._sync_to_slskd(transfers)
-
                 api_url = self._slskd_api_url()
                 if api_url:
-                    self._retry_dead_nicotine_transfers(transfers, api_url)
+                    try:
+                        slskd_downloads = self._fetch_slskd_downloads(api_url)
+                    except Exception as e:
+                        self.log(f"failed to fetch slskd downloads: {e}")
+                        slskd_downloads = None
+
+                    if slskd_downloads is not None:
+                        self._sync_from_slskd(transfers, slskd_downloads)
+                        self._sync_to_slskd(transfers, slskd_downloads)
+                        self._retry_dead_nicotine_transfers(transfers, api_url, slskd_downloads)
             except Exception as e:
                 self.log(f"Auto Queue error: {e}")
 
@@ -332,122 +362,118 @@ class Plugin(BasePlugin):
         resp.raise_for_status()
         return resp.json()
 
-    def _sync_from_slskd(self, known_transfers):
-        # Anything slskd already has queued/active gets mirrored into
-        # Nicotine+, so Nicotine+ works on it too (soularr/Lidarr or
-        # slskd's own web UI can queue downloads directly in slskd).
-        api_url = self._slskd_api_url()
-        if not api_url:
-            return
-
-        known_releases = {_release_key(t['virtual_path']) for t in known_transfers}
-
-        try:
-            slskd_downloads = self._fetch_slskd_downloads(api_url)
-        except Exception as e:
-            self.log(f"failed to fetch slskd downloads: {e}")
-            return
-
-        now = time.time()
-
+    @staticmethod
+    def _iter_slskd_files(slskd_downloads):
         for transfer in slskd_downloads:
             user = transfer.get('username')
-            if not user:
-                continue
-
             for directory in transfer.get('directories', []):
-                # Merge into known_releases only after the whole
-                # directory (one release from this one peer) is done, so
-                # sibling tracks of the same release/user don't block
-                # each other -- only a *different* peer offering the
-                # same release afterwards gets skipped.
-                newly_queued = set()
-
                 for file in directory.get('files', []):
-                    if file.get('state', '').startswith('Completed'):
-                        continue
+                    if user and file.get('filename'):
+                        yield user, file
 
-                    filename = file.get('filename')
-                    if not filename:
-                        continue
-
-                    release = _release_key(filename)
-                    if release in known_releases:
-                        continue
-
-                    resolved = self._alt_source_resolved.get(release)
-                    if resolved and resolved[0] == 'slskd' and now < resolved[1]:
-                        # We deliberately routed this replacement to slskd
-                        # only -- don't also duplicate it into Nicotine+.
-                        continue
-
-                    attempt_key = (user, release)
-                    last_attempt = self._slskd_mirror_attempts.get(attempt_key)
-                    if last_attempt and now - last_attempt < PUSH_FAILURE_COOLDOWN:
-                        continue
-
-                    self._slskd_mirror_attempts[attempt_key] = now
-
-                    try:
-                        self.core.downloads.enqueue_download(user, filename, size=file.get('size', 0))
-                        self.log(f"mirrored from slskd: {user} - {filename}")
-                        newly_queued.add(release)
-                    except Exception as e:
-                        self.log(f"failed to queue {user} - {filename} from slskd: {e}")
-
-                known_releases |= newly_queued
-
-    def _sync_to_slskd(self, known_transfers):
-        # Anything Nicotine+ has pending gets pushed to slskd too, so
-        # slskd's own connection also works on getting it.
-        api_url = self._slskd_api_url()
-        if not api_url:
-            return
-
-        pending = [
-            t for t in known_transfers
-            if t['status'] != 'Finished' and t['virtual_path'].lower().endswith(AUDIO_EXTENSIONS)
+    @classmethod
+    def _slskd_live_tracks(cls, slskd_downloads):
+        # Track fingerprints slskd is still working on, or already got --
+        # any user. The other side must not start a second copy of these.
+        return [
+            _track_tokens(file['filename'])
+            for _, file in cls._iter_slskd_files(slskd_downloads)
+            if file.get('state', '') not in SLSKD_FAILED_STATES
+            and file.get('state', '') != 'Completed, Cancelled'
         ]
-        if not pending:
-            return
 
-        try:
-            slskd_downloads = self._fetch_slskd_downloads(api_url)
-        except Exception as e:
-            self.log(f"failed to fetch slskd downloads for sync: {e}")
-            return
-
-        slskd_known_releases = set()
-        for transfer in slskd_downloads:
-            for directory in transfer.get('directories', []):
-                for file in directory.get('files', []):
-                    filename = file.get('filename')
-                    if filename:
-                        slskd_known_releases.add(_release_key(filename))
-
-        # Group by (user, release) so a whole album is pushed together --
-        # marking the release as known only once its group is done means
-        # sibling tracks don't block each other, while a second group for
-        # the same release (a different user/source) still gets skipped.
-        groups = {}
-        for t in pending:
-            key = (t['username'], _release_key(t['virtual_path']))
-            groups.setdefault(key, []).append(t)
+    def _sync_from_slskd(self, known_transfers, slskd_downloads):
+        # slskd is the primary client (soularr/Lidarr and its own web UI
+        # queue there). Nicotine+ only steps in as a fallback for files
+        # slskd *failed* to get -- never for ones slskd is still working
+        # on, which is what used to download the same track twice.
+        nicotine_tracks = [_track_tokens(t['virtual_path']) for t in known_transfers]
+        slskd_live = self._slskd_live_tracks(slskd_downloads)
 
         max_per_run = self.settings.get('slskd_sync_max_per_run', 60)
         added = 0
         now = time.time()
 
-        for (username, release), items in groups.items():
+        for user, file in self._iter_slskd_files(slskd_downloads):
             if added >= max_per_run:
                 break
-            if release in slskd_known_releases:
+            if file.get('state', '') not in SLSKD_FAILED_STATES:
+                continue
+
+            filename = file['filename']
+            if not filename.lower().endswith(AUDIO_EXTENSIONS):
+                continue
+
+            done_key = (user, filename)
+            if done_key in self._slskd_fallback_done:
+                continue
+
+            tokens = _track_tokens(filename)
+            release = _release_key(filename)
+
+            # Already in Nicotine+ (any status -- a dead one is handled by
+            # _retry_dead_nicotine_transfers), or slskd got/is getting the
+            # same track from someone else (e.g. an alternative source).
+            if _has_track(nicotine_tracks, tokens) or _has_track(slskd_live, tokens):
+                self._slskd_fallback_done.add(done_key)
+                continue
+
+            resolved = self._alt_source_resolved.get(release)
+            if resolved and resolved[0] == 'slskd' and now < resolved[1]:
+                continue
+
+            last_attempt = self._slskd_mirror_attempts.get(done_key)
+            if last_attempt and now - last_attempt < PUSH_FAILURE_COOLDOWN:
+                continue
+            self._slskd_mirror_attempts[done_key] = now
+
+            if self._track_already_shared(tokens):
+                self._slskd_fallback_done.add(done_key)
+                continue
+
+            try:
+                self.core.downloads.enqueue_download(user, filename, size=file.get('size', 0))
+            except Exception as e:
+                self.log(f"failed to queue {user} - {filename} from slskd: {e}")
+                continue
+
+            self.log(f"slskd failed ({file.get('state')}), falling back to Nicotine+: {user} - {filename}")
+            self._slskd_fallback_done.add(done_key)
+            nicotine_tracks.append(tokens)
+            added += 1
+
+    def _sync_to_slskd(self, known_transfers, slskd_downloads):
+        # Reverse fallback: Nicotine+ transfers that died (peer logged off,
+        # connection dropped, ...) get an alternative source searched and
+        # queued in slskd. Nothing that's still alive in Nicotine+ is
+        # pushed to slskd any more -- that was the other half of the
+        # duplicate downloads.
+        api_url = self._slskd_api_url()
+        slskd_live = self._slskd_live_tracks(slskd_downloads)
+
+        groups = {}
+        for t in known_transfers:
+            if t['status'] == 'Finished' or not t['virtual_path'].lower().endswith(AUDIO_EXTENSIONS):
+                continue
+            key = (t['username'], _release_key(t['virtual_path']))
+            groups.setdefault(key, []).append(t)
+
+        now = time.time()
+
+        for (username, release), items in groups.items():
+            if not all(t['status'] in NICOTINE_DEAD_STATUSES for t in items):
+                continue
+
+            # Only the tracks slskd doesn't already have in hand.
+            missing = [
+                t for t in items
+                if not _has_track(slskd_live, _track_tokens(t['virtual_path']))
+            ]
+            if not missing:
                 continue
 
             resolved = self._alt_source_resolved.get(release)
             if resolved and resolved[0] == 'nicotine' and now < resolved[1]:
-                # We deliberately routed this replacement to Nicotine+
-                # only -- don't also duplicate it into slskd.
                 continue
 
             failure_key = (username, release)
@@ -455,66 +481,16 @@ class Plugin(BasePlugin):
             if expiry and now < expiry:
                 continue
 
-            # If Nicotine+ already knows this source is dead (peer logged
-            # off, connection dropped, ...), pushing to slskd is a
-            # guaranteed HTTP 500 ("user appears to be offline") -- skip
-            # straight to searching for a different source instead of
-            # spamming the log with failures we already know about.
-            if all(t['status'] in NICOTINE_DEAD_STATUSES for t in items):
-                if release in self._alt_search_handled_this_cycle:
-                    continue
-                self._alt_search_handled_this_cycle.add(release)
-
-                sample_filenames = [t['virtual_path'] for t in items]
-                found = self._try_alternative_source(
-                    api_url, release, exclude_user=username, target='slskd',
-                    sample_filenames=sample_filenames,
-                )
-                cooldown = PUSH_SUCCESS_COOLDOWN if found else PUSH_FAILURE_COOLDOWN
-                self._slskd_push_failures[failure_key] = now + cooldown
-                slskd_known_releases.add(release)
+            if release in self._alt_search_handled_this_cycle:
                 continue
+            self._alt_search_handled_this_cycle.add(release)
 
-            group_succeeded = False
-
-            for t in items:
-                if added >= max_per_run:
-                    break
-
-                url = f"{api_url}/transfers/downloads/{quote(username, safe='')}"
-                payload = [{'filename': t['virtual_path'], 'size': t.get('size', 0)}]
-
-                try:
-                    r = requests.post(url, headers=self._slskd_headers(), json=payload, timeout=5)
-                    if r.ok:
-                        self.log(f"mirrored to slskd: {username} - {t['virtual_path']}")
-                        added += 1
-                        group_succeeded = True
-                    else:
-                        self.log(
-                            f"slskd rejected {username} - {t['virtual_path']}: "
-                            f"HTTP {r.status_code} {r.text.strip()}"
-                        )
-                except requests.RequestException as e:
-                    self.log(f"failed to push {username} - {t['virtual_path']} to slskd: {e}")
-
-            if group_succeeded:
-                self._slskd_push_failures.pop(failure_key, None)
-            elif release not in self._alt_search_handled_this_cycle:
-                # Nothing in this release got through -- likely an
-                # unreachable user. Back off instead of hammering it
-                # again next cycle, and try to find someone else who has
-                # the same release instead.
-                self._alt_search_handled_this_cycle.add(release)
-                sample_filenames = [t['virtual_path'] for t in items]
-                found = self._try_alternative_source(
-                    api_url, release, exclude_user=username, target='slskd',
-                    sample_filenames=sample_filenames,
-                )
-                cooldown = PUSH_SUCCESS_COOLDOWN if found else PUSH_FAILURE_COOLDOWN
-                self._slskd_push_failures[failure_key] = now + cooldown
-
-            slskd_known_releases.add(release)
+            found = self._try_alternative_source(
+                api_url, release, exclude_user=username, target='slskd',
+                sample_filenames=[t['virtual_path'] for t in missing],
+            )
+            cooldown = PUSH_SUCCESS_COOLDOWN if found else PUSH_FAILURE_COOLDOWN
+            self._slskd_push_failures[failure_key] = now + cooldown
 
     # -- alternative-source search: when a release's current source fails,
     # search slskd (the only side with a search API) for someone else who
@@ -758,13 +734,14 @@ class Plugin(BasePlugin):
 
         return queued_any
 
-    def _retry_dead_nicotine_transfers(self, known_transfers, api_url):
+    def _retry_dead_nicotine_transfers(self, known_transfers, api_url, slskd_downloads):
         # A download Nicotine+ already has can also be dead-ended (peer
         # logged off, connection dropped, ...) regardless of whether it
         # originated locally or was mirrored in from slskd. Search for a
         # different source for it too.
         now = time.time()
         seen_releases = set()
+        slskd_live = self._slskd_live_tracks(slskd_downloads)
 
         audio_transfers = [
             t for t in known_transfers if t['virtual_path'].lower().endswith(AUDIO_EXTENSIONS)
@@ -782,6 +759,14 @@ class Plugin(BasePlugin):
                 continue
             seen_releases.add(release)
 
+            # Tracks slskd is already getting (or got) need no replacement.
+            missing = [
+                f for f in release_filenames[release]
+                if not _has_track(slskd_live, _track_tokens(f))
+            ]
+            if not missing:
+                continue
+
             failure_key = (NICOTINE_SIDE_KEY, release)
             expiry = self._slskd_push_failures.get(failure_key)
             if expiry and now < expiry:
@@ -796,7 +781,7 @@ class Plugin(BasePlugin):
 
             found = self._try_alternative_source(
                 api_url, release, exclude_user=t['username'], target='nicotine',
-                sample_filenames=release_filenames[release],
+                sample_filenames=missing,
             )
 
             # The original dead transfer never disappears from Nicotine+'s
